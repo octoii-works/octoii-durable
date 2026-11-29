@@ -1,6 +1,6 @@
 [package]
 name = "octara-durable-server"
-description = "Explicit nested router, parallel layout loader, streaming HTML shell, and in-process test harness for octara-durable."
+description = "Explicit nested router, parallel layout loader, streaming HTML shell, HTTP/SSE/MCP transport, and in-process test harness for octara-durable."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 octara-durable-contract.workspace = true
 serde.workspace = true
 serde_json.workspace = true

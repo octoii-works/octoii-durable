@@ -1,18 +1,70 @@
 //! Explicit nested routing, parallel layout/page loading, document assembly, capability guards,
-//! and in-process testing.
+//! HTTP/SSE/MCP transport, and in-process testing.
+
+pub mod http;
+pub mod mcp;
 
 use octara_durable_contract::{
     Action, ActorKind, AuthContext, CachePolicy, CapabilityDecision, CapabilityManifest,
-    ContractError, EffectLevel, EndpointDescriptor, EndpointKind, IdempotencyKey, IslandDescriptor,
-    IslandSpec, ObjectDescriptor, Query, escape_html_attr, unescape_html_attr,
+    ContractError, Cursor, EffectLevel, EndpointDescriptor, EndpointKind, EventStream,
+    IdempotencyKey, IslandDescriptor, IslandSpec, ObjectDescriptor, Query, StreamFrame,
+    escape_html_attr, unescape_html_attr,
 };
+use serde::Serialize;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 /// Boxed future helper for type-erased route handlers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Type-erased stream receiver yielding JSON-encoded [`StreamFrame`] items for SSE/WS delivery.
+pub type RawEventReceiver = mpsc::Receiver<StreamFrame<serde_json::Value>>;
+
+/// Typed sender half of an [`EventStream`] channel.
+pub struct EventSender<E> {
+    tx: mpsc::Sender<StreamFrame<E>>,
+}
+
+impl<E> Clone for EventSender<E> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+impl<E> EventSender<E> {
+    pub async fn send(&self, frame: StreamFrame<E>) -> Result<(), ContractError> {
+        self.tx
+            .send(frame)
+            .await
+            .map_err(|_| ContractError::internal("event stream receiver dropped"))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// Typed receiver half of an [`EventStream`] channel.
+pub struct EventReceiver<E> {
+    rx: mpsc::Receiver<StreamFrame<E>>,
+}
+
+impl<E> EventReceiver<E> {
+    pub async fn recv(&mut self) -> Option<StreamFrame<E>> {
+        self.rx.recv().await
+    }
+}
+
+/// Create a bounded typed channel for streaming [`StreamFrame`]s from a route handler.
+pub fn event_channel<E>(buffer: usize) -> (EventSender<E>, EventReceiver<E>) {
+    let (tx, rx) = mpsc::channel(buffer.max(1));
+    (EventSender { tx }, EventReceiver { rx })
+}
 
 /// Extracted path parameters (e.g. `id` from `/projects/{id}`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,8 +94,8 @@ pub struct RequestCtx<S> {
 
 /// Extension Seam 4: Pluggable capability authorization and approval guard.
 ///
-/// Evaluated before executing registered queries and actions so human and agent callers
-/// share a single enforcement boundary.
+/// Evaluated before executing registered queries, actions, and streams so human and agent
+/// callers share a single enforcement boundary.
 pub trait CapabilityGuard: Send + Sync + 'static {
     fn check(
         &self,
@@ -227,9 +279,24 @@ type ErasedRpcFn<S> = Arc<
         + Sync,
 >;
 
+type ErasedStreamFn<S> = Arc<
+    dyn Fn(
+            Arc<S>,
+            serde_json::Value,
+            Cursor,
+        ) -> BoxFuture<'static, Result<RawEventReceiver, ContractError>>
+        + Send
+        + Sync,
+>;
+
 struct RegisteredRpc<S> {
     descriptor: EndpointDescriptor,
     handler: ErasedRpcFn<S>,
+}
+
+struct RegisteredStream<S> {
+    descriptor: EndpointDescriptor,
+    handler: ErasedStreamFn<S>,
 }
 
 #[derive(Clone)]
@@ -280,7 +347,7 @@ impl CompiledPattern {
     }
 }
 
-fn normalize_path(path: &str) -> String {
+pub(crate) fn normalize_path(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed == "/" {
         return "/".to_owned();
@@ -314,6 +381,7 @@ pub struct Router<S: Send + Sync + 'static> {
     pages: Vec<PageRoute<S>>,
     queries: HashMap<String, RegisteredRpc<S>>,
     actions: HashMap<String, RegisteredRpc<S>>,
+    streams: HashMap<String, RegisteredStream<S>>,
     guard: Arc<dyn CapabilityGuard>,
     manifest: CapabilityManifest,
 }
@@ -332,12 +400,13 @@ impl<S: Send + Sync + 'static> Router<S> {
             pages: Vec::new(),
             queries: HashMap::new(),
             actions: HashMap::new(),
+            streams: HashMap::new(),
             guard: Arc::new(DefaultCapabilityGuard),
             manifest: CapabilityManifest::default(),
         }
     }
 
-    /// Install a custom [`CapabilityGuard`] for query and action enforcement.
+    /// Install a custom [`CapabilityGuard`] for query, action, and stream enforcement.
     pub fn with_guard(mut self, guard: Arc<dyn CapabilityGuard>) -> Self {
         self.guard = guard;
         self
@@ -371,6 +440,7 @@ impl<S: Send + Sync + 'static> Router<S> {
             pages: Vec::new(),
             queries: HashMap::new(),
             actions: HashMap::new(),
+            streams: HashMap::new(),
             guard: Arc::clone(&self.guard),
             manifest: CapabilityManifest::default(),
         };
@@ -378,6 +448,7 @@ impl<S: Send + Sync + 'static> Router<S> {
         self.pages.extend(built.pages);
         self.queries.extend(built.queries);
         self.actions.extend(built.actions);
+        self.streams.extend(built.streams);
         self.manifest.endpoints.extend(built.manifest.endpoints);
         self.manifest.objects.extend(built.manifest.objects);
         self.manifest.islands.extend(built.manifest.islands);
@@ -497,6 +568,67 @@ impl<S: Send + Sync + 'static> Router<S> {
         self
     }
 
+    /// Register a resumable [`EventStream`] handler (`SSE` / `Last-Event-ID`).
+    pub fn stream<E, F, Fut>(mut self, handler: F) -> Self
+    where
+        E: EventStream,
+        E::Event: Serialize,
+        F: Fn(Arc<S>, E::Params, Cursor) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<EventReceiver<E::Event>, ContractError>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        let erased: ErasedStreamFn<S> = Arc::new(move |state, raw_params, since| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let params: E::Params = serde_json::from_value(raw_params)
+                    .map_err(|err| ContractError::bad_request(err.to_string()))?;
+                let mut typed_rx = handler(state, params, since).await?;
+                let (raw_tx, raw_rx) = mpsc::channel(64);
+                tokio::spawn(async move {
+                    while let Some(frame) = typed_rx.recv().await {
+                        let Ok(value) = serde_json::to_value(frame.event) else {
+                            break;
+                        };
+                        if raw_tx
+                            .send(StreamFrame {
+                                cursor: frame.cursor,
+                                event: value,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                Ok(raw_rx)
+            })
+        });
+        let path = normalize_path(E::PATH);
+        let descriptor = EndpointDescriptor {
+            kind: EndpointKind::EventStream,
+            path: path.clone(),
+            name: std::any::type_name::<E>().to_owned(),
+            description: E::DESCRIPTION.to_owned(),
+            effect_level: EffectLevel::ReadOnly,
+            required_scopes: E::REQUIRED_SCOPES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            input_schema: None,
+            output_schema: None,
+        };
+        self.manifest.endpoints.push(descriptor.clone());
+        self.streams.insert(
+            path,
+            RegisteredStream {
+                descriptor,
+                handler: erased,
+            },
+        );
+        self
+    }
+
     /// Register an [`IslandSpec`] in the [`CapabilityManifest`] for Dual-Surface discovery.
     pub fn island<I: IslandSpec>(mut self) -> Self {
         self.manifest.islands.push(IslandDescriptor {
@@ -523,6 +655,18 @@ impl<S: Send + Sync + 'static> Router<S> {
     /// Return the introspectable [`CapabilityManifest`] for this router.
     pub fn manifest(&self) -> &CapabilityManifest {
         &self.manifest
+    }
+
+    pub fn has_query(&self, path: &str) -> bool {
+        self.queries.contains_key(&normalize_path(path))
+    }
+
+    pub fn has_action(&self, path: &str) -> bool {
+        self.actions.contains_key(&normalize_path(path))
+    }
+
+    pub fn has_stream(&self, path: &str) -> bool {
+        self.streams.contains_key(&normalize_path(path))
     }
 
     /// Dispatch a page GET request, executing all matched layouts and the page loader in parallel.
@@ -614,16 +758,29 @@ impl<S: Send + Sync + 'static> Router<S> {
         input: Q::Input,
         auth: &AuthContext,
     ) -> Result<Q::Output, ContractError> {
-        let path = normalize_path(Q::PATH);
-        let rpc = self
-            .queries
-            .get(&path)
-            .ok_or_else(|| ContractError::not_found(format!("no query registered at `{path}`")))?;
-        enforce_guard(&*self.guard, &rpc.descriptor, auth)?;
         let raw_in =
             serde_json::to_value(input).map_err(|err| ContractError::bad_request(err.to_string()))?;
-        let raw_out = (rpc.handler)(state, raw_in).await?;
+        let raw_out = self
+            .dispatch_raw_query(state, Q::PATH, raw_in, auth)
+            .await?;
         serde_json::from_value(raw_out).map_err(|err| ContractError::internal(err.to_string()))
+    }
+
+    /// Dispatch a registered [`Query`] by path using JSON input/output.
+    pub async fn dispatch_raw_query(
+        &self,
+        state: Arc<S>,
+        path: &str,
+        raw_input: serde_json::Value,
+        auth: &AuthContext,
+    ) -> Result<serde_json::Value, ContractError> {
+        let normalized = normalize_path(path);
+        let rpc = self
+            .queries
+            .get(&normalized)
+            .ok_or_else(|| ContractError::not_found(format!("no query registered at `{normalized}`")))?;
+        enforce_guard(&*self.guard, &rpc.descriptor, auth)?;
+        (rpc.handler)(state, raw_input).await
     }
 
     /// Dispatch a typed [`Action`] by contract.
@@ -643,16 +800,47 @@ impl<S: Send + Sync + 'static> Router<S> {
         input: A::Input,
         auth: &AuthContext,
     ) -> Result<A::Output, ContractError> {
-        let path = normalize_path(A::PATH);
-        let rpc = self
-            .actions
-            .get(&path)
-            .ok_or_else(|| ContractError::not_found(format!("no action registered at `{path}`")))?;
-        enforce_guard(&*self.guard, &rpc.descriptor, auth)?;
         let raw_in =
             serde_json::to_value(input).map_err(|err| ContractError::bad_request(err.to_string()))?;
-        let raw_out = (rpc.handler)(state, raw_in).await?;
+        let raw_out = self
+            .dispatch_raw_action(state, A::PATH, raw_in, auth)
+            .await?;
         serde_json::from_value(raw_out).map_err(|err| ContractError::internal(err.to_string()))
+    }
+
+    /// Dispatch a registered [`Action`] by path using JSON input/output.
+    pub async fn dispatch_raw_action(
+        &self,
+        state: Arc<S>,
+        path: &str,
+        raw_input: serde_json::Value,
+        auth: &AuthContext,
+    ) -> Result<serde_json::Value, ContractError> {
+        let normalized = normalize_path(path);
+        let rpc = self
+            .actions
+            .get(&normalized)
+            .ok_or_else(|| ContractError::not_found(format!("no action registered at `{normalized}`")))?;
+        enforce_guard(&*self.guard, &rpc.descriptor, auth)?;
+        (rpc.handler)(state, raw_input).await
+    }
+
+    /// Dispatch a registered [`EventStream`] by path, returning a resumable JSON frame receiver.
+    pub async fn dispatch_raw_stream(
+        &self,
+        state: Arc<S>,
+        path: &str,
+        raw_params: serde_json::Value,
+        since: Cursor,
+        auth: &AuthContext,
+    ) -> Result<RawEventReceiver, ContractError> {
+        let normalized = normalize_path(path);
+        let stream = self
+            .streams
+            .get(&normalized)
+            .ok_or_else(|| ContractError::not_found(format!("no stream registered at `{normalized}`")))?;
+        enforce_guard(&*self.guard, &stream.descriptor, auth)?;
+        (stream.handler)(state, raw_params, since).await
     }
 }
 
@@ -777,6 +965,21 @@ impl<S: Send + Sync + 'static> TestApp<S> {
         self.router
             .dispatch_action_with_auth::<A>(Arc::clone(&self.state), input, auth)
             .await
+    }
+
+    pub async fn mcp(
+        &self,
+        request: serde_json::Value,
+        auth: &AuthContext,
+    ) -> serde_json::Value {
+        mcp::handle_mcp_request(
+            &self.router,
+            Arc::clone(&self.state),
+            request,
+            auth,
+            &mcp::McpServerInfo::default(),
+        )
+        .await
     }
 }
 
