@@ -1,6 +1,6 @@
 [package]
-name = "octara-durable-contract"
-description = "Target-agnostic route, action, stream, island, and durable-object contracts for octara-durable."
+name = "octoii-durable-contract"
+description = "Target-agnostic route, action, stream, island, and durable-object contracts for octoii-durable."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

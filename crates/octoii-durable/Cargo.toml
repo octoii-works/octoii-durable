@@ -1,5 +1,5 @@
 [package]
-name = "octara-durable"
+name = "octoii-durable"
 description = "Minimal, zero-magic full-stack Rust substrate with nested layouts, typed contracts, resumable streams, and pluggable Durable Objects."
 version.workspace = true
 edition.workspace = true
@@ -11,9 +11,9 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-octara-durable-contract.workspace = true
-octara-durable-object.workspace = true
-octara-durable-server.workspace = true
+octoii-durable-contract.workspace = true
+octoii-durable-object.workspace = true
+octoii-durable-server.workspace = true
 
 [lints]
 workspace = true

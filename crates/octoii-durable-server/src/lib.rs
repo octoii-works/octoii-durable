@@ -4,7 +4,7 @@
 pub mod http;
 pub mod mcp;
 
-use octara_durable_contract::{
+use octoii_durable_contract::{
     Action, ActorKind, AuthContext, CachePolicy, CapabilityDecision, CapabilityManifest,
     ContractError, Cursor, EffectLevel, EndpointDescriptor, EndpointKind, EventStream,
     IdempotencyKey, IslandDescriptor, IslandSpec, ObjectDescriptor, Query, StreamFrame,
@@ -881,11 +881,11 @@ pub struct DocumentResponse {
 impl DocumentResponse {
     /// Extract and deserialize typed props for the first matching [`IslandSpec`] in this document.
     pub fn extract_island_props<I: IslandSpec>(&self) -> Result<I::Props, ContractError> {
-        let island_marker = format!("data-octara-island=\"{}\"", escape_html_attr(I::NAME));
+        let island_marker = format!("data-octoii-island=\"{}\"", escape_html_attr(I::NAME));
         let start = self.html.find(&island_marker).ok_or_else(|| {
             ContractError::not_found(format!("island `{}` not found in document", I::NAME))
         })?;
-        let props_marker = "data-octara-props=\"";
+        let props_marker = "data-octoii-props=\"";
         let props_start = self.html[start..]
             .find(props_marker)
             .map(|offset| start + offset + props_marker.len())
@@ -986,8 +986,8 @@ impl<S: Send + Sync + 'static> TestApp<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octara_durable_contract::{Cursor, ObjectId, render_island_slot};
-    use octara_durable_object::{
+    use octoii_durable_contract::{Cursor, ObjectId, render_island_slot};
+    use octoii_durable_object::{
         DurableObject, MemoryStore, ObjectError, ObjectNamespace, ObjectState, ObjectTx,
     };
     use serde::{Deserialize, Serialize};

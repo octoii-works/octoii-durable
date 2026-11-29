@@ -1,6 +1,6 @@
 [package]
-name = "octara-durable-server"
-description = "Explicit nested router, parallel layout loader, streaming HTML shell, HTTP/SSE/MCP transport, and in-process test harness for octara-durable."
+name = "octoii-durable-server"
+description = "Explicit nested router, parallel layout loader, streaming HTML shell, HTTP/SSE/MCP transport, and in-process test harness for octoii-durable."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,13 +13,13 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-octara-durable-contract.workspace = true
+octoii-durable-contract.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-octara-durable-object.workspace = true
+octoii-durable-object.workspace = true
 
 [lints]
 workspace = true

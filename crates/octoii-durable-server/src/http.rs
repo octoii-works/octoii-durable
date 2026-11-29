@@ -9,7 +9,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use octara_durable_contract::{AuthContext, ContractError, Cursor};
+use octoii_durable_contract::{AuthContext, ContractError, Cursor};
 use serde_json::{Map, Value};
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -44,7 +44,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            manifest_path: "/.well-known/octara-manifest.json".to_owned(),
+            manifest_path: "/.well-known/octoii-manifest.json".to_owned(),
             mcp_path: "/mcp".to_owned(),
             server_info: McpServerInfo::default(),
             auth: Arc::new(AnonymousAuthExtractor),
@@ -350,10 +350,10 @@ fn error_response(err: ContractError) -> Response<ServerBody> {
 mod tests {
     use super::*;
     use crate::{Head, Layout, LayoutOutput, Page, PageOutput, RequestCtx, event_channel};
-    use octara_durable_contract::{
+    use octoii_durable_contract::{
         Action, CachePolicy, EffectLevel, EventStream, IslandSpec, ObjectId, render_island_slot,
     };
-    use octara_durable_object::{
+    use octoii_durable_object::{
         DurableObject, MemoryStore, ObjectError, ObjectNamespace, ObjectState, ObjectTx,
     };
     use serde::{Deserialize, Serialize};
@@ -554,12 +554,12 @@ mod tests {
         assert!(page_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(page_resp.contains("cache-control: no-store"));
         assert!(page_resp.contains("<title>Room alpha</title>"));
-        assert!(page_resp.contains("data-octara-island=\"room-panel\""));
+        assert!(page_resp.contains("data-octoii-island=\"room-panel\""));
 
         // 2. Machine manifest discovery.
         let manifest_resp = send_http(
             addr,
-            "GET /.well-known/octara-manifest.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /.well-known/octoii-manifest.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(manifest_resp.starts_with("HTTP/1.1 200 OK"));

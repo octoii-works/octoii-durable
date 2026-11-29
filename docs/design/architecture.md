@@ -1,4 +1,4 @@
-# octara-durable Architecture (v0.2)
+# octoii-durable Architecture (v0.2)
 
 ## 1. Motivation & Positioning
 
@@ -7,7 +7,7 @@ Modern full-stack web frameworks (such as Next.js) couple routing, rendering, ca
 1. **Implicit boundary & runtime tax**: File-level directives (`'use client'`, `'use server'`), multi-layer implicit caches, heavy JS/Node toolchains, and full-page hydration add latency, fragility, and boundaries that the type system cannot enforce.
 2. **Stateful, Dual-Surface (Human + Agent) applications**: Modern software is no longer just 200 ms stateless clicks from a browser. Applications increasingly serve **both humans** (streaming UI, direct manipulation, approval flows) **and automated agents/peers** (MCP, A2A, OpenAPI, CLI) over **long-lived, resumable, stateful sessions** that span minutes, hours, or days across restarts and devices.
 
-`octara-durable` is a **general-purpose, minimal, zero-magic full-stack Rust substrate** built around four orthogonal primitives. It is intentionally UI-agnostic, runtime-agnostic at its core, and domain-agnostic: it serves SaaS apps, content sites, dashboards, real-time collaboration, APIs, and Agent-First applications equally well, and pairs naturally with `octara-host-web` / `octara-ssr` on top.
+`octoii-durable` is a **general-purpose, minimal, zero-magic full-stack Rust substrate** built around four orthogonal primitives. It is intentionally UI-agnostic, runtime-agnostic at its core, and domain-agnostic: it serves SaaS apps, content sites, dashboards, real-time collaboration, APIs, and Agent-First applications equally well, and pairs naturally with `octara-host-web` / `octara-ssr` on top.
 
 ## 2. Explicit Non-Goals
 
@@ -27,20 +27,20 @@ Optional Extensions:   Protocol Projections (MCP / A2A / OpenAPI) · Storage / S
                                      │
 Optional UI Layer:     octara-ssr + octara-host-web (Islands / Full Web App) | Plain HTML
 ──────────────────────────────────────────────────────────────────────────────────────────
-octara-durable Core:
-  1. octara-durable-contract  (native + wasm32, serde-only; Dual-Surface contracts & manifest)
-  2. octara-durable-object    (runtime-agnostic DurableObject + atomic turn commit + Effect outbox
+octoii-durable Core:
+  1. octoii-durable-contract  (native + wasm32, serde-only; Dual-Surface contracts & manifest)
+  2. octoii-durable-object    (runtime-agnostic DurableObject + atomic turn commit + Effect outbox
                                + ObjectLocator; optional native Tokio host adapter)
-  3. octara-durable-server    (Nested Router + Parallel Loaders + Streaming Document/Island +
+  3. octoii-durable-server    (Nested Router + Parallel Loaders + Streaming Document/Island +
                                HTTP/SSE/MCP gateways + in-process TestApp)
-  4. octara-durable           (Facade crate)
+  4. octoii-durable           (Facade crate)
 ──────────────────────────────────────────────────────────────────────────────────────────
 Rust Foundation:       http / serde / bytes (+ optional tokio adapter)
 ```
 
 ## 4. The Four Core Primitives
 
-### 4.1 Dual-Surface Typed Contracts (`octara-durable-contract`)
+### 4.1 Dual-Surface Typed Contracts (`octoii-durable-contract`)
 
 Instead of body-stripping proc-macros or maintaining separate APIs for UI and automation, every capability is declared once as an explicit Rust contract:
 
@@ -58,14 +58,14 @@ From this single `CapabilityManifest`, thin outer layers project the **exact sam
 - **Human surfaces**: Streaming HTML, `octara` Islands, and resumable SSE feeds.
 - **Machine / Agent surfaces**: MCP tools/resources, A2A Agent Cards (`/.well-known/agent.json`), OpenAPI specs, and CLIs—without duplicating definitions or allowing drift.
 
-### 4.2 Explicit Nested Routing & Parallel Layout Loading (`octara-durable-server`)
+### 4.2 Explicit Nested Routing & Parallel Layout Loading (`octoii-durable-server`)
 
 - Routes are assembled in explicit Rust code (`Router::new().layout(...).scope(...).page(...)`).
 - When a request matches `/dashboard/projects/{id}`, the server executes all matched `Layout::load` and `Page::load` futures **in parallel**, merges `Head` metadata from outer to inner, applies explicit `CachePolicy`, and renders the resulting `Document` with optional `IslandSlot` markers.
 - The server layer binds the same router and durable object namespaces to real HTTP, Resumable SSE (`Last-Event-ID`), WebSocket, and optional protocol projections (such as MCP endpoints).
 - An in-process `TestApp` allows deterministic, zero-port, zero-browser testing of full HTML rendering, island prop extraction, typed actions, capability manifests, and resumable streams.
 
-### 4.3 Runtime-Agnostic, Transactional Durable Objects (`octara-durable-object`)
+### 4.3 Runtime-Agnostic, Transactional Durable Objects (`octoii-durable-object`)
 
 - **Virtual Single-Writer Actor**: Every `(namespace, key)` pair (`ObjectId`) resolves to at most one active single-writer instance at a time, eliminating distributed locks for per-entity consistency.
 - **Atomic Turn Commit**: A single turn (`on_command`, `on_alarm`, or `on_effect_finished`) commits its **KV state mutations, persisted `Event` frames (with monotonic `Cursor`s), alarm updates, and optional outbox `Effect` directives atomically** before fanning out events to live subscribers. If the process crashes mid-turn, state, event history, and alarms never diverge.
@@ -82,7 +82,7 @@ From this single `CapabilityManifest`, thin outer layers project the **exact sam
 - The server emits semantic HTML + `<head>` + explicit cache headers.
 - Interactive islands are emitted as standard HTML containers:
   ```html
-  <div data-octara-island="approval-card" data-octara-props='{"requestId":"req_42"}'>
+  <div data-octoii-island="approval-card" data-octoii-props='{"requestId":"req_42"}'>
     <!-- Optional SSR fallback markup to prevent CLS -->
   </div>
   ```
@@ -91,7 +91,7 @@ From this single `CapabilityManifest`, thin outer layers project the **exact sam
 
 ## 5. The Four Pluggable Extension Seams
 
-To scale cleanly from zero-dependency unit tests to single-binary self-hosting, local-first multi-device apps, edge workers, or managed cloud fleets without forking the core, `octara-durable` exposes four clean trait boundaries:
+To scale cleanly from zero-dependency unit tests to single-binary self-hosting, local-first multi-device apps, edge workers, or managed cloud fleets without forking the core, `octoii-durable` exposes four clean trait boundaries:
 
 1. **Atomic Storage & State Engine Seam (`ObjectStore` / Turn Commit)**
    - Built-in `MemoryStore` for instant tests and deterministic simulation.
@@ -110,10 +110,10 @@ To scale cleanly from zero-dependency unit tests to single-binary self-hosting, 
 ## 6. Phased Roadmap
 
 1. **Phase 1 — Contract & Durable Seam Solidification (v0.1)**:
-   - Extend `octara-durable-contract` with side-effect/approval annotations, schema descriptors, `IdempotencyKey`, and `AuthContext`.
-   - Upgrade `octara-durable-object` to atomic turn commits (KV + persisted event log + alarm + optional `Effect` outbox/`Interrupted`), `ObjectLocator`, and feature-gated Tokio runtime (`wasm32`-clean core).
+   - Extend `octoii-durable-contract` with side-effect/approval annotations, schema descriptors, `IdempotencyKey`, and `AuthContext`.
+   - Upgrade `octoii-durable-object` to atomic turn commits (KV + persisted event log + alarm + optional `Effect` outbox/`Interrupted`), `ObjectLocator`, and feature-gated Tokio runtime (`wasm32`-clean core).
 2. **Phase 2 — Dual-Surface Transport & Projections (v0.2)**:
-   - Bind `octara-durable-server` to real HTTP + Resumable SSE (`Last-Event-ID`) + WebSocket.
+   - Bind `octoii-durable-server` to real HTTP + Resumable SSE (`Last-Event-ID`) + WebSocket.
    - Ship a thin MCP projection and `/.well-known/agent.json` / OpenAPI manifest projection over the exact same `Router` and `DurableObject` namespaces.
 3. **Phase 3 — `octara` End-to-End Integration (v0.3)**:
    - Pair with `octara-ssr` + `octara-host-web` for a full Dual-Surface demo: a single-binary Rust app driven simultaneously by a browser UI (0 KB default WASM + selective Island) and an MCP agent over one `DurableObject`.

@@ -1,4 +1,4 @@
-# octara-durable
+# octoii-durable
 
 A minimal, zero-magic, general-purpose full-stack Rust substrate with explicit nested layouts, Dual-Surface (Human + Agent) typed contracts, resumable event streams, runtime-agnostic transactional Durable Objects, and a UI-agnostic Streaming HTML + Island protocol.
 
@@ -16,10 +16,10 @@ Designed to stand on its own for plain HTML / API / real-time / Agent-First serv
 
 | Crate | Role | Targets |
 | --- | --- | --- |
-| [`octara-durable-contract`](crates/octara-durable-contract) | Shared `Action`, `Query`, `EventStream`, `IslandSpec`, `CachePolicy`, `ObjectId`, and Dual-Surface `CapabilityManifest` contracts | `native`, `wasm32` |
-| [`octara-durable-object`](crates/octara-durable-object) | Runtime-agnostic `DurableObject` trait, atomic turn commit, optional `Effect` outbox, `ObjectLocator`, and native Tokio single-writer actor host | `native` (`wasm32` core planned) |
-| [`octara-durable-server`](crates/octara-durable-server) | Explicit nested `Router`, parallel layout/page loading, head merging, streaming document shell, island slot serialization, and in-process `TestApp` | `native` |
-| [`octara-durable`](crates/octara-durable) | Public facade re-exporting the core substrate | `native` |
+| [`octoii-durable-contract`](crates/octoii-durable-contract) | Shared `Action`, `Query`, `EventStream`, `IslandSpec`, `CachePolicy`, `ObjectId`, and Dual-Surface `CapabilityManifest` contracts | `native`, `wasm32` |
+| [`octoii-durable-object`](crates/octoii-durable-object) | Runtime-agnostic `DurableObject` trait, atomic turn commit, optional `Effect` outbox, `ObjectLocator`, and native Tokio single-writer actor host | `native` (`wasm32` core planned) |
+| [`octoii-durable-server`](crates/octoii-durable-server) | Explicit nested `Router`, parallel layout/page loading, head merging, streaming document shell, island slot serialization, and in-process `TestApp` | `native` |
+| [`octoii-durable`](crates/octoii-durable) | Public facade re-exporting the core substrate | `native` |
 
 ## Documentation
 

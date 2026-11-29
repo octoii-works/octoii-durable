@@ -1,11 +1,11 @@
 //! Thin Model Context Protocol (MCP) JSON-RPC 2.0 projection over [`Router`].
 //!
-//! Projects every registered [`Query`](octara_durable_contract::Query) and
-//! [`Action`](octara_durable_contract::Action) in [`CapabilityManifest`] into MCP tools,
+//! Projects every registered [`Query`](octoii_durable_contract::Query) and
+//! [`Action`](octoii_durable_contract::Action) in [`CapabilityManifest`] into MCP tools,
 //! sharing the exact same handlers and [`CapabilityGuard`](crate::CapabilityGuard) as human HTTP calls.
 
 use crate::Router;
-use octara_durable_contract::{
+use octoii_durable_contract::{
     ActorKind, AuthContext, EffectLevel, EndpointDescriptor, EndpointKind,
 };
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ pub struct McpServerInfo {
 impl Default for McpServerInfo {
     fn default() -> Self {
         Self {
-            name: "octara-durable".to_owned(),
+            name: "octoii-durable".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }

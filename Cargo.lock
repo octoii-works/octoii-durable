@@ -128,16 +128,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "octara-durable"
+name = "octoii-durable"
 version = "0.0.1"
 dependencies = [
- "octara-durable-contract",
- "octara-durable-object",
- "octara-durable-server",
+ "octoii-durable-contract",
+ "octoii-durable-object",
+ "octoii-durable-server",
 ]
 
 [[package]]
-name = "octara-durable-contract"
+name = "octoii-durable-contract"
 version = "0.0.1"
 dependencies = [
  "serde",
@@ -145,17 +145,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "octara-durable-object"
+name = "octoii-durable-object"
 version = "0.0.1"
 dependencies = [
- "octara-durable-contract",
+ "octoii-durable-contract",
  "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "octara-durable-server"
+name = "octoii-durable-server"
 version = "0.0.1"
 dependencies = [
  "bytes",
@@ -163,8 +163,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "octara-durable-contract",
- "octara-durable-object",
+ "octoii-durable-contract",
+ "octoii-durable-object",
  "serde",
  "serde_json",
  "tokio",

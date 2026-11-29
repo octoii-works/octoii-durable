@@ -5,7 +5,7 @@
 //! `--no-default-features`. Enabling the default `tokio` feature adds [`ObjectNamespace`],
 //! [`ObjectStub`], and [`ObjectSubscription`] for native single-writer actor hosting.
 
-use octara_durable_contract::{ContractError, Cursor, ObjectId, StreamFrame};
+use octoii_durable_contract::{ContractError, Cursor, ObjectId, StreamFrame};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;

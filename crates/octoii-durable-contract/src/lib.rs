@@ -179,7 +179,7 @@ pub struct StreamFrame<E> {
     pub event: E,
 }
 
-/// Explicit HTTP cache policy. Nothing in `octara-durable` is cached implicitly.
+/// Explicit HTTP cache policy. Nothing in `octoii-durable` is cached implicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CachePolicy {
     #[default]
@@ -291,7 +291,7 @@ pub fn render_island_slot<I: IslandSpec>(
     let escaped_props = escape_html_attr(&props_json);
     let escaped_name = escape_html_attr(I::NAME);
     Ok(format!(
-        "<div data-octara-island=\"{escaped_name}\" data-octara-props=\"{escaped_props}\">{fallback_html}</div>"
+        "<div data-octoii-island=\"{escaped_name}\" data-octoii-props=\"{escaped_props}\">{fallback_html}</div>"
     ))
 }
 
@@ -410,10 +410,10 @@ mod tests {
             initial: 7,
         };
         let html = render_island_slot::<CounterIsland>(&props, "<span>7</span>").unwrap();
-        assert!(html.contains("data-octara-island=\"counter-box\""));
+        assert!(html.contains("data-octoii-island=\"counter-box\""));
         assert!(html.contains("<span>7</span>"));
 
-        let marker = "data-octara-props=\"";
+        let marker = "data-octoii-props=\"";
         let start = html.find(marker).unwrap() + marker.len();
         let end = html[start..].find('"').unwrap() + start;
         let raw_json = unescape_html_attr(&html[start..end]);
