@@ -1,8 +1,10 @@
-//! Explicit nested routing, parallel layout/page loading, document assembly, and in-process testing.
+//! Explicit nested routing, parallel layout/page loading, document assembly, capability guards,
+//! and in-process testing.
 
 use octara_durable_contract::{
-    Action, CachePolicy, CapabilityManifest, ContractError, EndpointDescriptor, EndpointKind,
-    IslandSpec, Query, escape_html_attr, unescape_html_attr,
+    Action, ActorKind, AuthContext, CachePolicy, CapabilityDecision, CapabilityManifest,
+    ContractError, EffectLevel, EndpointDescriptor, EndpointKind, IdempotencyKey, IslandDescriptor,
+    IslandSpec, ObjectDescriptor, Query, escape_html_attr, unescape_html_attr,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -34,6 +36,52 @@ pub struct RequestCtx<S> {
     pub state: Arc<S>,
     pub path: String,
     pub params: PathParams,
+    pub auth: AuthContext,
+    pub idempotency_key: Option<IdempotencyKey>,
+}
+
+/// Extension Seam 4: Pluggable capability authorization and approval guard.
+///
+/// Evaluated before executing registered queries and actions so human and agent callers
+/// share a single enforcement boundary.
+pub trait CapabilityGuard: Send + Sync + 'static {
+    fn check(
+        &self,
+        endpoint: &EndpointDescriptor,
+        auth: &AuthContext,
+    ) -> CapabilityDecision;
+}
+
+/// Default [`CapabilityGuard`] enforcing declared `required_scopes` and requiring approval
+/// when an automated [`ActorKind::Agent`] invokes an [`EffectLevel::RequiresApproval`] endpoint.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultCapabilityGuard;
+
+impl CapabilityGuard for DefaultCapabilityGuard {
+    fn check(
+        &self,
+        endpoint: &EndpointDescriptor,
+        auth: &AuthContext,
+    ) -> CapabilityDecision {
+        for scope in &endpoint.required_scopes {
+            if !auth.has_scope(scope) {
+                return CapabilityDecision::Deny {
+                    reason: format!("missing required scope `{scope}`"),
+                };
+            }
+        }
+        if endpoint.effect_level == EffectLevel::RequiresApproval
+            && auth.actor == ActorKind::Agent
+        {
+            return CapabilityDecision::RequireApproval {
+                reason: format!(
+                    "endpoint `{}` requires human approval for agent callers",
+                    endpoint.path
+                ),
+            };
+        }
+        CapabilityDecision::Allow
+    }
 }
 
 /// Document `<head>` metadata merged deterministically from outer layout to inner page.
@@ -160,19 +208,29 @@ pub trait Page<S: Send + Sync + 'static>: Send + Sync + 'static {
 }
 
 type ErasedLayoutFn<S> = Arc<
-    dyn Fn(Arc<RequestCtx<S>>) -> BoxFuture<'static, Result<Box<dyn FnOnce(String) -> LayoutOutput + Send>, ContractError>>
+    dyn Fn(
+            Arc<RequestCtx<S>>,
+        ) -> BoxFuture<'static, Result<Box<dyn FnOnce(String) -> LayoutOutput + Send>, ContractError>>
         + Send
         + Sync,
 >;
 
-type ErasedPageFn<S> =
-    Arc<dyn Fn(Arc<RequestCtx<S>>) -> BoxFuture<'static, Result<PageOutput, ContractError>> + Send + Sync>;
+type ErasedPageFn<S> = Arc<
+    dyn Fn(Arc<RequestCtx<S>>) -> BoxFuture<'static, Result<PageOutput, ContractError>>
+        + Send
+        + Sync,
+>;
 
 type ErasedRpcFn<S> = Arc<
     dyn Fn(Arc<S>, serde_json::Value) -> BoxFuture<'static, Result<serde_json::Value, ContractError>>
         + Send
         + Sync,
 >;
+
+struct RegisteredRpc<S> {
+    descriptor: EndpointDescriptor,
+    handler: ErasedRpcFn<S>,
+}
 
 #[derive(Clone)]
 struct CompiledPattern {
@@ -254,8 +312,9 @@ pub struct Router<S: Send + Sync + 'static> {
     prefix: String,
     layouts: Vec<ErasedLayoutFn<S>>,
     pages: Vec<PageRoute<S>>,
-    queries: HashMap<String, ErasedRpcFn<S>>,
-    actions: HashMap<String, ErasedRpcFn<S>>,
+    queries: HashMap<String, RegisteredRpc<S>>,
+    actions: HashMap<String, RegisteredRpc<S>>,
+    guard: Arc<dyn CapabilityGuard>,
     manifest: CapabilityManifest,
 }
 
@@ -273,8 +332,15 @@ impl<S: Send + Sync + 'static> Router<S> {
             pages: Vec::new(),
             queries: HashMap::new(),
             actions: HashMap::new(),
+            guard: Arc::new(DefaultCapabilityGuard),
             manifest: CapabilityManifest::default(),
         }
+    }
+
+    /// Install a custom [`CapabilityGuard`] for query and action enforcement.
+    pub fn with_guard(mut self, guard: Arc<dyn CapabilityGuard>) -> Self {
+        self.guard = guard;
+        self
     }
 
     /// Attach a layout wrapping all pages registered afterward in this scope.
@@ -305,6 +371,7 @@ impl<S: Send + Sync + 'static> Router<S> {
             pages: Vec::new(),
             queries: HashMap::new(),
             actions: HashMap::new(),
+            guard: Arc::clone(&self.guard),
             manifest: CapabilityManifest::default(),
         };
         let built = configure(child);
@@ -313,6 +380,7 @@ impl<S: Send + Sync + 'static> Router<S> {
         self.actions.extend(built.actions);
         self.manifest.endpoints.extend(built.manifest.endpoints);
         self.manifest.objects.extend(built.manifest.objects);
+        self.manifest.islands.extend(built.manifest.islands);
         self
     }
 
@@ -331,6 +399,11 @@ impl<S: Send + Sync + 'static> Router<S> {
             kind: EndpointKind::Page,
             path: full_path.clone(),
             name: std::any::type_name::<P>().to_owned(),
+            description: String::new(),
+            effect_level: EffectLevel::ReadOnly,
+            required_scopes: Vec::new(),
+            input_schema: None,
+            output_schema: None,
         });
         self.pages.push(PageRoute {
             pattern: CompiledPattern::parse(&full_path),
@@ -358,12 +431,27 @@ impl<S: Send + Sync + 'static> Router<S> {
             })
         });
         let path = normalize_path(Q::PATH);
-        self.manifest.endpoints.push(EndpointDescriptor {
+        let descriptor = EndpointDescriptor {
             kind: EndpointKind::Query,
             path: path.clone(),
             name: std::any::type_name::<Q>().to_owned(),
-        });
-        self.queries.insert(path, erased);
+            description: Q::DESCRIPTION.to_owned(),
+            effect_level: EffectLevel::ReadOnly,
+            required_scopes: Q::REQUIRED_SCOPES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            input_schema: Q::input_schema(),
+            output_schema: Q::output_schema(),
+        };
+        self.manifest.endpoints.push(descriptor.clone());
+        self.queries.insert(
+            path,
+            RegisteredRpc {
+                descriptor,
+                handler: erased,
+            },
+        );
         self
     }
 
@@ -385,12 +473,50 @@ impl<S: Send + Sync + 'static> Router<S> {
             })
         });
         let path = normalize_path(A::PATH);
-        self.manifest.endpoints.push(EndpointDescriptor {
+        let descriptor = EndpointDescriptor {
             kind: EndpointKind::Action,
             path: path.clone(),
             name: std::any::type_name::<A>().to_owned(),
+            description: A::DESCRIPTION.to_owned(),
+            effect_level: A::EFFECT_LEVEL,
+            required_scopes: A::REQUIRED_SCOPES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            input_schema: A::input_schema(),
+            output_schema: A::output_schema(),
+        };
+        self.manifest.endpoints.push(descriptor.clone());
+        self.actions.insert(
+            path,
+            RegisteredRpc {
+                descriptor,
+                handler: erased,
+            },
+        );
+        self
+    }
+
+    /// Register an [`IslandSpec`] in the [`CapabilityManifest`] for Dual-Surface discovery.
+    pub fn island<I: IslandSpec>(mut self) -> Self {
+        self.manifest.islands.push(IslandDescriptor {
+            name: I::NAME.to_owned(),
+            description: I::DESCRIPTION.to_owned(),
+            props_schema: I::props_schema(),
         });
-        self.actions.insert(path, erased);
+        self
+    }
+
+    /// Register a Durable Object namespace in the [`CapabilityManifest`].
+    pub fn object_namespace(
+        mut self,
+        namespace: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        self.manifest.objects.push(ObjectDescriptor {
+            namespace: namespace.into(),
+            description: description.into(),
+        });
         self
     }
 
@@ -405,6 +531,17 @@ impl<S: Send + Sync + 'static> Router<S> {
         state: Arc<S>,
         path: &str,
     ) -> Result<DocumentResponse, ContractError> {
+        self.dispatch_page_with_auth(state, path, AuthContext::anonymous())
+            .await
+    }
+
+    /// Dispatch a page GET request with an explicit [`AuthContext`].
+    pub async fn dispatch_page_with_auth(
+        &self,
+        state: Arc<S>,
+        path: &str,
+        auth: AuthContext,
+    ) -> Result<DocumentResponse, ContractError> {
         let Some((route, params)) = self
             .pages
             .iter()
@@ -417,6 +554,8 @@ impl<S: Send + Sync + 'static> Router<S> {
             state,
             path: normalize_path(path),
             params,
+            auth,
+            idempotency_key: None,
         });
 
         // Execute all matched layouts and the leaf page loader concurrently.
@@ -464,14 +603,26 @@ impl<S: Send + Sync + 'static> Router<S> {
         state: Arc<S>,
         input: Q::Input,
     ) -> Result<Q::Output, ContractError> {
+        self.dispatch_query_with_auth::<Q>(state, input, &AuthContext::anonymous())
+            .await
+    }
+
+    /// Dispatch a typed [`Query`] with [`AuthContext`] enforcement.
+    pub async fn dispatch_query_with_auth<Q: Query>(
+        &self,
+        state: Arc<S>,
+        input: Q::Input,
+        auth: &AuthContext,
+    ) -> Result<Q::Output, ContractError> {
         let path = normalize_path(Q::PATH);
-        let handler = self
+        let rpc = self
             .queries
             .get(&path)
             .ok_or_else(|| ContractError::not_found(format!("no query registered at `{path}`")))?;
+        enforce_guard(&*self.guard, &rpc.descriptor, auth)?;
         let raw_in =
             serde_json::to_value(input).map_err(|err| ContractError::bad_request(err.to_string()))?;
-        let raw_out = handler(state, raw_in).await?;
+        let raw_out = (rpc.handler)(state, raw_in).await?;
         serde_json::from_value(raw_out).map_err(|err| ContractError::internal(err.to_string()))
     }
 
@@ -481,15 +632,41 @@ impl<S: Send + Sync + 'static> Router<S> {
         state: Arc<S>,
         input: A::Input,
     ) -> Result<A::Output, ContractError> {
+        self.dispatch_action_with_auth::<A>(state, input, &AuthContext::anonymous())
+            .await
+    }
+
+    /// Dispatch a typed [`Action`] with [`AuthContext`] enforcement.
+    pub async fn dispatch_action_with_auth<A: Action>(
+        &self,
+        state: Arc<S>,
+        input: A::Input,
+        auth: &AuthContext,
+    ) -> Result<A::Output, ContractError> {
         let path = normalize_path(A::PATH);
-        let handler = self
+        let rpc = self
             .actions
             .get(&path)
             .ok_or_else(|| ContractError::not_found(format!("no action registered at `{path}`")))?;
+        enforce_guard(&*self.guard, &rpc.descriptor, auth)?;
         let raw_in =
             serde_json::to_value(input).map_err(|err| ContractError::bad_request(err.to_string()))?;
-        let raw_out = handler(state, raw_in).await?;
+        let raw_out = (rpc.handler)(state, raw_in).await?;
         serde_json::from_value(raw_out).map_err(|err| ContractError::internal(err.to_string()))
+    }
+}
+
+fn enforce_guard(
+    guard: &dyn CapabilityGuard,
+    descriptor: &EndpointDescriptor,
+    auth: &AuthContext,
+) -> Result<(), ContractError> {
+    match guard.check(descriptor, auth) {
+        CapabilityDecision::Allow => Ok(()),
+        CapabilityDecision::Deny { reason } => Err(ContractError::forbidden(reason)),
+        CapabilityDecision::RequireApproval { reason } => {
+            Err(ContractError::approval_required(reason))
+        }
     }
 }
 
@@ -560,15 +737,45 @@ impl<S: Send + Sync + 'static> TestApp<S> {
         self.router.dispatch_page(Arc::clone(&self.state), path).await
     }
 
+    pub async fn get_as(
+        &self,
+        path: &str,
+        auth: AuthContext,
+    ) -> Result<DocumentResponse, ContractError> {
+        self.router
+            .dispatch_page_with_auth(Arc::clone(&self.state), path, auth)
+            .await
+    }
+
     pub async fn query<Q: Query>(&self, input: Q::Input) -> Result<Q::Output, ContractError> {
         self.router
             .dispatch_query::<Q>(Arc::clone(&self.state), input)
             .await
     }
 
+    pub async fn query_as<Q: Query>(
+        &self,
+        input: Q::Input,
+        auth: &AuthContext,
+    ) -> Result<Q::Output, ContractError> {
+        self.router
+            .dispatch_query_with_auth::<Q>(Arc::clone(&self.state), input, auth)
+            .await
+    }
+
     pub async fn action<A: Action>(&self, input: A::Input) -> Result<A::Output, ContractError> {
         self.router
             .dispatch_action::<A>(Arc::clone(&self.state), input)
+            .await
+    }
+
+    pub async fn action_as<A: Action>(
+        &self,
+        input: A::Input,
+        auth: &AuthContext,
+    ) -> Result<A::Output, ContractError> {
+        self.router
+            .dispatch_action_with_auth::<A>(Arc::clone(&self.state), input, auth)
             .await
     }
 }
@@ -578,7 +785,7 @@ mod tests {
     use super::*;
     use octara_durable_contract::{Cursor, ObjectId, render_island_slot};
     use octara_durable_object::{
-        DurableObject, MemoryStorage, ObjectCtx, ObjectError, ObjectNamespace, ScopedStorage,
+        DurableObject, MemoryStore, ObjectError, ObjectNamespace, ObjectState, ObjectTx,
     };
     use serde::{Deserialize, Serialize};
 
@@ -594,25 +801,26 @@ mod tests {
 
     impl DurableObject for RoomObject {
         const NAMESPACE: &'static str = "room";
+        const DESCRIPTION: &'static str = "Collaborative message room";
         type Command = RoomCmd;
         type Reply = Vec<String>;
         type Event = String;
 
-        async fn on_start(_id: ObjectId, storage: ScopedStorage) -> Result<Self, ObjectError> {
-            let messages = storage.get("messages").await?.unwrap_or_default();
+        fn on_start(_id: ObjectId, state: &ObjectState) -> Result<Self, ObjectError> {
+            let messages = state.get("messages")?.unwrap_or_default();
             Ok(Self { messages })
         }
 
-        async fn on_command(
+        fn on_command(
             &mut self,
             cmd: Self::Command,
-            ctx: &mut ObjectCtx<Self::Event>,
+            tx: &mut ObjectTx<'_, Self::Event>,
         ) -> Result<Self::Reply, ObjectError> {
             match cmd {
                 RoomCmd::Post(msg) => {
                     self.messages.push(msg.clone());
-                    ctx.storage().put("messages", &self.messages).await?;
-                    ctx.emit(msg);
+                    tx.put("messages", &self.messages)?;
+                    tx.emit(msg)?;
                     Ok(self.messages.clone())
                 }
                 RoomCmd::Snapshot => Ok(self.messages.clone()),
@@ -633,6 +841,7 @@ mod tests {
     struct RoomIsland;
     impl IslandSpec for RoomIsland {
         const NAME: &'static str = "room-panel";
+        const DESCRIPTION: &'static str = "Live room message panel";
         type Props = RoomIslandProps;
     }
 
@@ -645,8 +854,20 @@ mod tests {
     struct PostMessage;
     impl Action for PostMessage {
         const PATH: &'static str = "/api/rooms/post";
+        const DESCRIPTION: &'static str = "Append a message to a room";
+        const EFFECT_LEVEL: EffectLevel = EffectLevel::Mutating;
         type Input = PostMessageReq;
         type Output = Vec<String>;
+    }
+
+    struct DeleteRoom;
+    impl Action for DeleteRoom {
+        const PATH: &'static str = "/api/rooms/delete";
+        const DESCRIPTION: &'static str = "Permanently delete a room";
+        const EFFECT_LEVEL: EffectLevel = EffectLevel::RequiresApproval;
+        const REQUIRED_SCOPES: &'static [&'static str] = &["rooms:admin"];
+        type Input = String;
+        type Output = bool;
     }
 
     struct RootLayout;
@@ -698,14 +919,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nested_layout_island_action_and_durable_object_end_to_end() {
-        let storage = Arc::new(MemoryStorage::new());
+    async fn nested_layout_island_action_guard_and_durable_object_end_to_end() {
+        let store = Arc::new(MemoryStore::new());
         let state = AppState {
-            rooms: ObjectNamespace::new(storage),
+            rooms: ObjectNamespace::new(store),
         };
 
         let router = Router::new()
             .layout(RootLayout)
+            .island::<RoomIsland>()
+            .object_namespace(RoomObject::NAMESPACE, RoomObject::DESCRIPTION)
             .scope("/rooms", |s| s.page("/{id}", RoomPage))
             .action::<PostMessage, _, _>(|state, req| async move {
                 let stub = state
@@ -716,12 +939,30 @@ mod tests {
                 stub.call(RoomCmd::Post(req.body))
                     .await
                     .map_err(|e| ContractError::internal(e.to_string()))
-            });
+            })
+            .action::<DeleteRoom, _, _>(|_state, _room_id| async move { Ok(true) });
 
         let app = TestApp::new(router, state);
-        assert_eq!(app.manifest().endpoints.len(), 2);
+        assert_eq!(app.manifest().endpoints.len(), 3);
+        assert_eq!(app.manifest().islands.len(), 1);
+        assert_eq!(app.manifest().objects.len(), 1);
 
-        // Post a message via typed Action into the Durable Object.
+        // CapabilityGuard enforces scopes and RequiresApproval for agent callers.
+        let agent = AuthContext::agent("agent-1").with_scopes(["rooms:admin"]);
+        let err = app
+            .action_as::<DeleteRoom>("alpha".to_owned(), &agent)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "APPROVAL_REQUIRED");
+
+        let human = AuthContext::human("alice").with_scopes(["rooms:admin"]);
+        assert!(
+            app.action_as::<DeleteRoom>("alpha".to_owned(), &human)
+                .await
+                .unwrap()
+        );
+
+        // Post a message via typed Action into the transactional Durable Object.
         let msgs = app
             .action::<PostMessage>(PostMessageReq {
                 room_id: "alpha".to_owned(),

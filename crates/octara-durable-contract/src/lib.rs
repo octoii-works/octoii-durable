@@ -3,23 +3,148 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 
+/// Side-effect and approval classification for a capability.
+///
+/// Both human UIs and automated agents (MCP, A2A, OpenAPI, CLI) inspect this level
+/// to decide whether an operation is safe to invoke automatically or requires human approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EffectLevel {
+    ReadOnly,
+    Idempotent,
+    #[default]
+    Mutating,
+    RequiresApproval,
+}
+
+/// Caller-supplied idempotency key for safe action retries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IdempotencyKey(pub String);
+
+impl IdempotencyKey {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IdempotencyKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Classification of the caller invoking a route, query, action, or stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ActorKind {
+    #[default]
+    Anonymous,
+    Human,
+    Agent,
+    Service,
+}
+
+/// Pluggable authentication and authorization context carried across Dual-Surface requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthContext {
+    pub subject: Option<String>,
+    pub actor: ActorKind,
+    pub scopes: Vec<String>,
+}
+
+impl AuthContext {
+    pub fn anonymous() -> Self {
+        Self::default()
+    }
+
+    pub fn human(subject: impl Into<String>) -> Self {
+        Self {
+            subject: Some(subject.into()),
+            actor: ActorKind::Human,
+            scopes: Vec::new(),
+        }
+    }
+
+    pub fn agent(subject: impl Into<String>) -> Self {
+        Self {
+            subject: Some(subject.into()),
+            actor: ActorKind::Agent,
+            scopes: Vec::new(),
+        }
+    }
+
+    pub fn service(subject: impl Into<String>) -> Self {
+        Self {
+            subject: Some(subject.into()),
+            actor: ActorKind::Service,
+            scopes: Vec::new(),
+        }
+    }
+
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+}
+
+/// Decision returned by a pluggable capability guard before executing a capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapabilityDecision {
+    Allow,
+    Deny { reason: String },
+    RequireApproval { reason: String },
+}
+
 /// Typed read-only endpoint contract (`GET`).
 pub trait Query: 'static {
     const PATH: &'static str;
+    const DESCRIPTION: &'static str = "";
+    const REQUIRED_SCOPES: &'static [&'static str] = &[];
     type Input: Serialize + DeserializeOwned + Send + Sync + 'static;
     type Output: Serialize + DeserializeOwned + Send + Sync + 'static;
+
+    fn input_schema() -> Option<serde_json::Value> {
+        None
+    }
+
+    fn output_schema() -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Typed mutation endpoint contract (`POST`).
 pub trait Action: 'static {
     const PATH: &'static str;
+    const DESCRIPTION: &'static str = "";
+    const EFFECT_LEVEL: EffectLevel = EffectLevel::Mutating;
+    const REQUIRED_SCOPES: &'static [&'static str] = &[];
     type Input: Serialize + DeserializeOwned + Send + Sync + 'static;
     type Output: Serialize + DeserializeOwned + Send + Sync + 'static;
+
+    fn input_schema() -> Option<serde_json::Value> {
+        None
+    }
+
+    fn output_schema() -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Typed server-pushed event stream contract (`SSE` / `WebSocket`).
 pub trait EventStream: 'static {
     const PATH: &'static str;
+    const DESCRIPTION: &'static str = "";
+    const REQUIRED_SCOPES: &'static [&'static str] = &[];
     type Params: Serialize + DeserializeOwned + Send + Sync + 'static;
     type Event: Serialize + DeserializeOwned + Clone + Send + Sync + 'static;
 }
@@ -27,7 +152,12 @@ pub trait EventStream: 'static {
 /// Named interactive island contract serialized by SSR and mounted by a client host (e.g. `octara-host-web`).
 pub trait IslandSpec: 'static {
     const NAME: &'static str;
+    const DESCRIPTION: &'static str = "";
     type Props: Serialize + DeserializeOwned + Send + Sync + 'static;
+
+    fn props_schema() -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Monotonic cursor for resumable event streams (`Last-Event-ID`).
@@ -123,6 +253,18 @@ impl ContractError {
         Self::new(400, "BAD_REQUEST", message)
     }
 
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(401, "UNAUTHORIZED", message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(403, "FORBIDDEN", message)
+    }
+
+    pub fn approval_required(message: impl Into<String>) -> Self {
+        Self::new(403, "APPROVAL_REQUIRED", message)
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(404, "NOT_FOUND", message)
     }
@@ -194,22 +336,37 @@ pub struct EndpointDescriptor {
     pub kind: EndpointKind,
     pub path: String,
     pub name: String,
+    pub description: String,
+    pub effect_level: EffectLevel,
+    pub required_scopes: Vec<String>,
+    pub input_schema: Option<serde_json::Value>,
+    pub output_schema: Option<serde_json::Value>,
 }
 
 /// Descriptor for a registered Durable Object namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectDescriptor {
     pub namespace: String,
+    pub description: String,
+}
+
+/// Descriptor for a registered interactive [`IslandSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IslandDescriptor {
+    pub name: String,
+    pub description: String,
+    pub props_schema: Option<serde_json::Value>,
 }
 
 /// Introspectable manifest of all capabilities exposed by a server instance.
 ///
-/// Upper-layer adapters (OpenAPI, MCP, A2A / Agent Mesh) can project from this manifest
-/// without duplicating route or object registrations.
+/// Upper-layer adapters (OpenAPI, MCP, A2A / Agent Mesh, CLI) project from this single
+/// manifest without duplicating route, island, or durable-object registrations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityManifest {
     pub endpoints: Vec<EndpointDescriptor>,
     pub objects: Vec<ObjectDescriptor>,
+    pub islands: Vec<IslandDescriptor>,
 }
 
 #[cfg(test)]
@@ -225,6 +382,7 @@ mod tests {
     struct CounterIsland;
     impl IslandSpec for CounterIsland {
         const NAME: &'static str = "counter-box";
+        const DESCRIPTION: &'static str = "Interactive counter widget";
         type Props = CounterProps;
     }
 
@@ -261,5 +419,14 @@ mod tests {
         let raw_json = unescape_html_attr(&html[start..end]);
         let decoded: CounterProps = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(decoded, props);
+    }
+
+    #[test]
+    fn auth_context_tracks_actor_and_scopes() {
+        let agent = AuthContext::agent("agent-1").with_scopes(["rooms:read", "rooms:write"]);
+        assert_eq!(agent.actor, ActorKind::Agent);
+        assert_eq!(agent.subject.as_deref(), Some("agent-1"));
+        assert!(agent.has_scope("rooms:write"));
+        assert!(!agent.has_scope("admin"));
     }
 }

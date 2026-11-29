@@ -1,17 +1,21 @@
 [package]
 name = "octara-durable-object"
-description = "Platform-agnostic Durable Object primitives and native single-writer Tokio runtime for octara-durable."
+description = "Runtime-agnostic transactional Durable Object primitives and optional native Tokio host for octara-durable."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio"]
+
 [dependencies]
 octara-durable-contract.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 
 [lints]
 workspace = true
